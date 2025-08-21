@@ -1,0 +1,336 @@
+const express = require('express');
+const bodyParser = require('body-parser');
+const sqlite3 = require('sqlite3').verbose();
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const path = require('path');
+
+const app = express();
+const port = 3000;
+const JWT_SECRET = 'fitness_tracker_super_secret_key'; // Use environment variable in production!
+
+app.use(bodyParser.json());
+app.use(express.static('public')); // This wouldn't work for a single file, so we serve HTML as a string.
+
+// --- INITIALIZE DATABASE ---
+const db = new sqlite3.Database(':memory:'); // In-memory DB for demo
+
+db.serialize(() => {
+  // Create all tables
+  db.run(`CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT UNIQUE, password_hash TEXT, weight REAL)`);
+  db.run(`CREATE TABLE friend_connections (id INTEGER PRIMARY KEY, user_id_1 INTEGER, user_id_2 INTEGER, status TEXT DEFAULT 'pending', FOREIGN KEY (user_id_1) REFERENCES users (id), FOREIGN KEY (user_id_2) REFERENCES users (id))`);
+  db.run(`CREATE TABLE workouts (id INTEGER PRIMARY KEY, user_id INTEGER, date TEXT, duration_minutes INTEGER, notes TEXT, FOREIGN KEY (user_id) REFERENCES users (id))`);
+  db.run(`CREATE TABLE exercises (id INTEGER PRIMARY KEY, name TEXT UNIQUE)`);
+  db.run(`CREATE TABLE workout_exercises (id INTEGER PRIMARY KEY, workout_id INTEGER, exercise_id INTEGER, sets INTEGER, reps INTEGER, weight_kg REAL, FOREIGN KEY (workout_id) REFERENCES workouts (id), FOREIGN KEY (exercise_id) REFERENCES exercises (id))`);
+  db.run(`CREATE TABLE goals (id INTEGER PRIMARY KEY, user_id INTEGER, type TEXT, target_value REAL, start_date TEXT, end_date TEXT, status TEXT, FOREIGN KEY (user_id) REFERENCES users (id))`);
+
+  // Pre-populate exercises
+  const defaultExercises = ['Running', 'Bench Press', 'Squats', 'Deadlift', 'Bicep Curls', 'Pull-Ups', 'Plank'];
+  const stmt = db.prepare("INSERT INTO exercises (name) VALUES (?)");
+  defaultExercises.forEach(ex => stmt.run(ex));
+  stmt.finalize();
+
+  // Create a demo user (password: 'demo')
+  bcrypt.hash('demo', 10, (err, hash) => {
+    if (err) throw err;
+    db.run("INSERT INTO users (name, email, password_hash, weight) VALUES (?, ?, ?, ?)", ['Demo User', 'demo@example.com', hash, 70.5]);
+  });
+});
+
+// --- MIDDLEWARE ---
+const authenticateToken = (req, res, next) => {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.split(' ')[1];
+  if (!token) return res.sendStatus(401);
+  jwt.verify(token, JWT_SECRET, (err, user) => {
+    if (err) return res.sendStatus(403);
+    req.user = user;
+    next();
+  });
+};
+
+// --- API ROUTES ---
+// Auth
+app.post('/api/register', async (req, res) => {
+  const { name, email, password, weight } = req.body;
+  try {
+    const hashedPassword = await bcrypt.hash(password, 10);
+    db.run("INSERT INTO users (name, email, password_hash, weight) VALUES (?, ?, ?, ?)", [name, email, hashedPassword, weight], function (err) {
+      if (err) return res.status(400).json({ error: 'Registration failed. Email may exist.' });
+      const token = jwt.sign({ id: this.lastID, email }, JWT_SECRET, { expiresIn: '24h' });
+      res.status(201).json({ message: 'User created', token, userId: this.lastID });
+    });
+  } catch (error) {
+    res.status(500).json({ error: 'Server error during registration' });
+  }
+});
+
+app.post('/api/login', async (req, res) => {
+  const { email, password } = req.body;
+  db.get("SELECT * FROM users WHERE email = ?", [email], async (err, user) => {
+    if (err || !user || !(await bcrypt.compare(password, user.password_hash))) return res.status(401).json({ error: 'Invalid credentials' });
+    const token = jwt.sign({ id: user.id, email: user.email }, JWT_SECRET, { expiresIn: '24h' });
+    res.json({ message: 'Login successful', token, userId: user.id, userName: user.name });
+  });
+});
+
+// User
+app.get('/api/profile', authenticateToken, (req, res) => {
+  db.get("SELECT id, name, email, weight FROM users WHERE id = ?", [req.user.id], (err, row) => err ? res.status(500).send(err.message) : res.json(row));
+});
+
+app.put('/api/profile', authenticateToken, (req, res) => {
+  const { name, weight } = req.body;
+  db.run("UPDATE users SET name = ?, weight = ? WHERE id = ?", [name, weight, req.user.id], function (err) {
+    if (err) return res.status(500).send(err.message);
+    res.json({ message: 'Profile updated', changes: this.changes });
+  });
+});
+
+// Workouts
+app.post('/api/workouts', authenticateToken, (req, res) => {
+  const { date, duration_minutes, notes, exercises } = req.body;
+  db.run('BEGIN TRANSACTION');
+  db.run("INSERT INTO workouts (user_id, date, duration_minutes, notes) VALUES (?, ?, ?, ?)", [req.user.id, date, duration_minutes, notes], function (err) {
+    if (err) { db.run('ROLLBACK'); return res.status(500).send(err.message); }
+    const workoutId = this.lastID;
+    const stmt = db.prepare("INSERT INTO workout_exercises (workout_id, exercise_id, sets, reps, weight_kg) VALUES (?, ?, ?, ?, ?)");
+    exercises.forEach(ex => { if (ex.id && ex.sets) stmt.run(workoutId, ex.id, ex.sets, ex.reps, ex.weight); });
+    stmt.finalize((err) => {
+      if (err) { db.run('ROLLBACK'); return res.status(500).send(err.message); }
+      db.run('COMMIT');
+      res.status(201).json({ message: 'Workout saved!', workoutId });
+    });
+  });
+});
+
+app.get('/api/workouts', authenticateToken, (req, res) => {
+  const sql = `
+    SELECT w.*, we.*, e.name as exercise_name FROM workouts w
+    LEFT JOIN workout_exercises we ON w.id = we.workout_id
+    LEFT JOIN exercises e ON we.exercise_id = e.id
+    WHERE w.user_id = ? ORDER BY w.date DESC
+  `;
+  db.all(sql, [req.user.id], (err, rows) => {
+    if (err) return res.status(500).send(err.message);
+    const workoutsMap = {};
+    rows.forEach(row => {
+      if (!workoutsMap[row.workout_id]) {
+        workoutsMap[row.workout_id] = { id: row.workout_id, date: row.date, duration_minutes: row.duration_minutes, notes: row.notes, exercises: [] };
+      }
+      if (row.exercise_id) workoutsMap[row.workout_id].exercises.push({ name: row.exercise_name, sets: row.sets, reps: row.reps, weight_kg: row.weight_kg });
+    });
+    res.json(Object.values(workoutsMap));
+  });
+});
+
+// Leaderboard
+app.get('/api/leaderboard', authenticateToken, (req, res) => {
+  const sql = `
+    WITH accepted_friends AS (
+      SELECT CASE WHEN user_id_1 = ? THEN user_id_2 WHEN user_id_2 = ? THEN user_id_1 END AS friend_id
+      FROM friend_connections WHERE (user_id_1 = ? OR user_id_2 = ?) AND status = 'accepted'
+    )
+    SELECT u.id, u.name, COUNT(w.id) as workout_count FROM accepted_friends af
+    JOIN users u ON u.id = af.friend_id
+    LEFT JOIN workouts w ON w.user_id = u.id AND w.date >= date('now', 'weekday 0', '-7 days') AND w.date < date('now', '+1 day')
+    GROUP BY u.id ORDER BY workout_count DESC, u.name
+  `;
+  const userId = req.user.id;
+  db.all(sql, [userId, userId, userId, userId], (err, rows) => {
+    if (err) { console.error(err); return res.status(500).send(err.message); }
+    res.json(rows);
+  });
+});
+
+// Exercises (for dropdown)
+app.get('/api/exercises', authenticateToken, (req, res) => {
+  db.all("SELECT * FROM exercises", (err, rows) => err ? res.status(500).send(err.message) : res.json(rows));
+});
+
+// --- SERVE FRONTEND HTML ---
+app.get('/', (req, res) => {
+  res.send(`
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Fitness Tracker</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 40px; background: #f4f4f4; }
+        .section { background: white; padding: 20px; margin-bottom: 20px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+        input, select, button { padding: 10px; margin: 5px; border: 1px solid #ddd; border-radius: 4px; }
+        button { background: #333; color: white; cursor: pointer; }
+        button:hover { background: #555; }
+        .hidden { display: none; }
+        .exercise-row { border-bottom: 1px solid #eee; padding: 10px 0; }
+        #leaderboardList { list-style-type: none; padding: 0; }
+        #leaderboardList li { padding: 10px; background: #f9f9f9; margin-bottom: 5px; border-radius: 4px; }
+    </style>
+</head>
+<body>
+    <h1>Personal Fitness Tracker</h1>
+
+    <div id="authSection">
+        <div class="section" id="loginDiv">
+            <h2>Login</h2>
+            <input type="email" id="loginEmail" placeholder="Email" value="demo@example.com"><br>
+            <input type="password" id="loginPassword" placeholder="Password" value="demo"><br>
+            <button onclick="login()">Login</button>
+            <button onclick="showDiv('registerDiv')">Register</button>
+        </div>
+
+        <div class="section hidden" id="registerDiv">
+            <h2>Register</h2>
+            <input type="text" id="registerName" placeholder="Name"><br>
+            <input type="email" id="registerEmail" placeholder="Email"><br>
+            <input type="password" id="registerPassword" placeholder="Password"><br>
+            <input type="number" id="registerWeight" placeholder="Weight (kg)"><br>
+            <button onclick="register()">Register</button>
+            <button onclick="showDiv('loginDiv')">Back to Login</button>
+        </div>
+    </div>
+
+    <div id="appSection" class="hidden">
+        <h2>Welcome, <span id="userName"></span>! <button onclick="logout()" style="background: #d9534f;">Logout</button></h2>
+
+        <div class="section">
+            <h3>Your Profile</h3>
+            <p>Email: <span id="profileEmail"></span></p>
+            <p>Weight: <span id="profileWeight"></span> kg</p>
+            <input type="number" id="updateWeight" placeholder="New Weight (kg)">
+            <button onclick="updateProfile()">Update Weight</button>
+        </div>
+
+        <div class="section">
+            <h3>Log a New Workout</h3>
+            <input type="date" id="workoutDate">
+            <input type="number" id="workoutDuration" placeholder="Duration (mins)"><br>
+            <div id="exerciseContainer"></div>
+            <button onclick="addExerciseRow()">+ Add Exercise</button><br>
+            <button onclick="logWorkout()" style="margin-top: 10px; background: #28a745;">Save Workout</button>
+        </div>
+
+        <div class="section">
+            <h3>Workout History <button onclick="loadWorkouts()">Refresh</button></h3>
+            <div id="workoutHistory"></div>
+        </div>
+
+        <div class="section">
+            <h3>Leaderboard (This Week's Workouts) <button onclick="loadLeaderboard()">Refresh</button></h3>
+            <ul id="leaderboardList"></ul>
+        </div>
+    </div>
+
+    <script>
+        let authToken = '';
+        let currentUser = {};
+
+        function showDiv(divId) { document.querySelectorAll('#authSection > div').forEach(d => d.classList.add('hidden')); document.getElementById(divId).classList.remove('hidden'); }
+        function showApp() { document.getElementById('authSection').classList.add('hidden'); document.getElementById('appSection').classList.remove('hidden'); loadProfile(); loadExercises(); addExerciseRow(); loadWorkouts(); loadLeaderboard(); }
+
+        // Auth Functions
+        async function apiCall(url, options = {}) {
+            if (authToken) options.headers = { ...options.headers, 'Authorization': 'Bearer ' + authToken };
+            const response = await fetch(url, options);
+            if (response.status === 401) logout();
+            return response;
+        }
+        async function login() {
+            const credentials = { email: document.getElementById('loginEmail').value, password: document.getElementById('loginPassword').value };
+            const response = await apiCall('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(credentials) });
+            const data = await response.json();
+            if (response.ok) { authToken = data.token; currentUser = { id: data.userId, name: data.userName }; showApp(); } else { alert('Error: ' + data.error); }
+        }
+        async function register() {
+            const userData = { name: document.getElementById('registerName').value, email: document.getElementById('registerEmail').value, password: document.getElementById('registerPassword').value, weight: parseFloat(document.getElementById('registerWeight').value) };
+            const response = await apiCall('/api/register', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(userData) });
+            const data = await response.json();
+            if (response.ok) { authToken = data.token; currentUser = { id: data.userId, name: userData.name }; showApp(); } else { alert('Error: ' + data.error); }
+        }
+        function logout() { authToken = ''; currentUser = {}; document.getElementById('appSection').classList.add('hidden'); document.getElementById('authSection').classList.remove('hidden'); showDiv('loginDiv'); }
+
+        // Profile Functions
+        async function loadProfile() {
+            const response = await apiCall('/api/profile');
+            const profile = await response.json();
+            document.getElementById('userName').textContent = profile.name;
+            document.getElementById('profileEmail').textContent = profile.email;
+            document.getElementById('profileWeight').textContent = profile.weight;
+        }
+        async function updateProfile() {
+            const newWeight = parseFloat(document.getElementById('updateWeight').value);
+            const response = await apiCall('/api/profile', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ weight: newWeight, name: currentUser.name }) });
+            if (response.ok) { alert('Weight updated!'); loadProfile(); document.getElementById('updateWeight').value = ''; }
+        }
+
+        // Workout Functions
+        let exerciseOptions = [];
+        async function loadExercises() {
+            const response = await apiCall('/api/exercises');
+            exerciseOptions = await response.json();
+        }
+        function addExerciseRow() {
+            const container = document.getElementById('exerciseContainer');
+            const rowDiv = document.createElement('div');
+            rowDiv.className = 'exercise-row';
+            let optionsHtml = exerciseOptions.map(ex => '<option value="' + ex.id + '">' + ex.name + '</option>').join('');
+            rowDiv.innerHTML = '<select class="exercise-select">' + optionsHtml + '</select> ' +
+                               'Sets: <input type="number" class="exercise-sets" placeholder="Sets" min="1"> ' +
+                               'Reps: <input type="number" class="exercise-reps" placeholder="Reps" min="1"> ' +
+                               'Weight (kg): <input type="number" class="exercise-weight" placeholder="Weight" step="0.1" min="0"> ' +
+                               '<button onclick="this.parentElement.remove()" style="background: #d9534f;">Remove</button>';
+            container.appendChild(rowDiv);
+        }
+        async function logWorkout() {
+            const date = document.getElementById('workoutDate').value;
+            const duration = document.getElementById('workoutDuration').value;
+            const exerciseRows = document.getElementById('exerciseContainer').children;
+            let exercises = [];
+            for (let row of exerciseRows) {
+                exercises.push({
+                    id: row.querySelector('.exercise-select').value,
+                    sets: row.querySelector('.exercise-sets').value,
+                    reps: row.querySelector('.exercise-reps').value,
+                    weight: row.querySelector('.exercise-weight').value
+                });
+            }
+            const workoutData = { date, duration_minutes: duration, notes: "", exercises };
+            const response = await apiCall('/api/workouts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(workoutData) });
+            if (response.ok) { alert('Workout logged!'); document.getElementById('workoutDate').value = ''; document.getElementById('workoutDuration').value = ''; document.getElementById('exerciseContainer').innerHTML = ''; addExerciseRow(); loadWorkouts(); loadLeaderboard(); } else { alert('Error saving workout'); }
+        }
+        async function loadWorkouts() {
+            const response = await apiCall('/api/workouts');
+            const workouts = await response.json();
+            const historyDiv = document.getElementById('workoutHistory');
+            historyDiv.innerHTML = '<p>' + (workouts.length === 0 ? 'No workouts found.' : '') + '</p>';
+            workouts.forEach(workout => {
+                const workoutEl = document.createElement('div');
+                workoutEl.innerHTML = '<strong>' + workout.date + '</strong> - ' + workout.duration_minutes + ' minutes<ul>';
+                workout.exercises.forEach(ex => { workoutEl.innerHTML += '<li>' + ex.sets + 'x' + ex.reps + ' ' + ex.name + ' @ ' + ex.weight_kg + 'kg</li>'; });
+                workoutEl.innerHTML += '</ul><hr>';
+                historyDiv.appendChild(workoutEl);
+            });
+        }
+
+        // Leaderboard Function
+        async function loadLeaderboard() {
+            const response = await apiCall('/api/leaderboard');
+            const leaderboard = await response.json();
+            const listEl = document.getElementById('leaderboardList');
+            listEl.innerHTML = '';
+            leaderboard.forEach(friend => {
+                const item = document.createElement('li');
+                item.textContent = friend.name + ': ' + friend.workout_count + ' workouts';
+                listEl.appendChild(item);
+            });
+            if (leaderboard.length === 0) listEl.innerHTML = '<li>No friends on the leaderboard yet.</li>';
+        }
+    </script>
+</body>
+</html>
+  `);
+});
+
+app.listen(port, () => console.log(`Fitness tracker running on http://localhost:${port}`));
